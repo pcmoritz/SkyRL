@@ -26,10 +26,7 @@ import json
 import storage16 as store
 import storage_guard16 as guard
 
-info = guard.stats()
-for kind in guard.BUDGET:
-    if not guard.medium(kind, info):
-        raise RuntimeError(f"Insufficient storage for {kind}")
+guard.check_launch(guard.stats(), os.getenv("TMAX_RESUME"))
 if not (os.getenv("TMAX_RESUME") or os.getenv("TMAX_FINAL_ONLY")):
     frozen = os.getenv("TMAX_FIRST_FROZEN") == "1"
     for name in ("recovery.json", "allow_update_fullwide01c", "gradient_fullwide01c.json"):

@@ -79,6 +79,9 @@ For recovery, [continue16.py](continue16.py) reconciles local and remote state
 and archives work after the last committed step. Run it only with the trainer
 stopped and after sourcing `env.sh`. It takes a unique `restore10_YYYYMMDD_HHMMSS`
 archive name and prints the verified checkpoint path for `TMAX_RESUME`.
+Both disks must retain their safety reserves during a restore. The launcher
+checks the staged copy against the cloud inventory before counting its space
+toward the next checkpoint. Each save checks actual free space again.
 
 ## Snapshot scope
 
@@ -92,7 +95,7 @@ data and one-off recovery scripts from earlier runs.
 For the CPU checks from the repository root, run the following without a Ray cluster.
 
 ```bash
-for check in verify_rollouts verify_length verify_pool; do
+for check in verify_rollouts verify_length verify_pool verify_storage; do
     uv run --isolated --no-project --python 3.12 "examples/train/qwen4_bit_exact/tmax/$check.py" > "/tmp/$check.log" 2>&1 || exit 1
 done
 ```

@@ -53,6 +53,36 @@ def medium(kind, info, required=0):
     return root(kind)
 
 
+def check_launch(info, resume):
+    """Model the space after loading an already staged, verified checkpoint."""
+    # Check both live reserves and the worker export budget before projecting any space.
+    if not medium("exports_wide01", info):
+        raise RuntimeError("Insufficient storage for export or disk reserves")
+    if medium("checkpoints10", info):
+        return
+    if resume:
+        from storage16 import S, aws, local_ok
+
+        folder = Path(resume)
+        entries = json.loads(aws("s3", "cp", S + "/RECOVERY.json", "-", "--only-show-errors"))
+        item = next((e for e in entries if folder.name == f"global_step_{e['step']}"), None)
+        if not item or item["path"] != f"checkpoints/{folder.name}":
+            raise RuntimeError("No recovery record for staged checkpoint")
+        destination(folder, "checkpoints10", item["step"])
+        if any(f.is_symlink() for f in folder.rglob("*")) or local_ok(folder) != item["sizes"]:
+            raise RuntimeError("Unverified checkpoint inventory")
+        remote(item)
+        # release() removes this copy before sampling. Count allocated blocks of single-link files.
+        staged = 0
+        for name, size in item["sizes"].items():
+            stat = (folder / name).stat()
+            if stat.st_nlink == 1:
+                staged += min(size, stat.st_blocks * 512)
+        if medium("checkpoints10", dict(info, shared=info["shared"] + staged)):
+            return
+    raise RuntimeError("Insufficient storage for the next full checkpoint")
+
+
 def log(phase, **extra):
     row = dict(utc=time.time(), phase=phase, **stats(), **extra)
     with (R / "storage16.jsonl").open("a") as f:
