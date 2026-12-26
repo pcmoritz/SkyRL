@@ -88,6 +88,28 @@ async def main(td):
     print("PASS 4 batches of 8x32, no early repeats, state reload, quarantine and raw token accounting")
 
 
+def check_guest_users():
+    from sandbox_audit import inspect_task
+
+    def holds(grader):
+        return inspect_task("fixture", "Describe runuser -u user", "", grader, True)["hold"]
+
+    for grader in (
+        'subprocess.run(["runuser", "-u", "user", "--", "id"])',
+        "timeout 20s runuser -u user -- bash job.sh",
+        'runner = shutil.which("runuser")',
+        "os.setgroups([])",
+        "os.setuid(account.pw_uid)",
+        'args = ["su", "-", "user", "-c", script]',
+        "su -s /bin/bash user -c 'id'",
+    ):
+        assert holds(grader) == ["requires_guest_user_switch"]
+    for grader in ("", 'allowed = {"su", "create", "compress"}', "id user", "user = os.getuid()"):
+        assert not holds(grader)
+    print("PASS grader user switching and ordinary user references")
+
+
 if __name__ == "__main__":
+    check_guest_users()
     with tempfile.TemporaryDirectory() as td:
         asyncio.run(main(td))

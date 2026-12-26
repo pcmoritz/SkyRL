@@ -42,6 +42,15 @@ def inspect_task(k, instruction, setup, grader, internet):
         reasons.append("requires_guest_procfs")
     if found(r"\b(?:modprobe |mount -t |docker run |systemctl (?:start|restart) )", grader):
         reasons.append("requires_host_services")
+    # The rootless guest maps a single UID/GID. These graders switch identities
+    # after the submitted program has finished, even when its output is correct.
+    if found(
+        r"""\brunuser\b[^\n]{0,42}?(?:--user|-u)\b|shutil\.which\(['"]runuser['"]\)"""
+        r"""|\bos\.(?:set(?:uid|gid|groups)|initgroups)\("""
+        r"""|(?<![\w-])su(?:["']\s*,\s*["']|\s+)(?:-s\b|-l\b|-(?=["'\s]))""",
+        grader,
+    ):
+        reasons.append("requires_guest_user_switch")
     assets = []
     if speech:
         assets.append("asr")

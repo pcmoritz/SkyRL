@@ -119,8 +119,11 @@ inputs and credentials out of task images and prompts.
 To prepare a worker, first run [sandbox_audit.py](sandbox_audit.py) with the
 Tmax data root, the run directory and a new JSON output path. The audit reads
 instructions, setup scripts, task metadata and graders. It flags tasks needing
-unavailable process information or host services. Use the run's quarantine
-directory to hold those tasks before sampling. Keep pre-existing exclusions.
+unavailable process information, a Linux user switch, or host services.
+The rootless guest only maps one user and group. A grader that switches to a
+different user can fail after the solver has produced correct output. Use the
+run's quarantine directory to hold those tasks before sampling. Keep
+pre-existing exclusions.
 
 Prepare a dedicated `TMAX_TRAIN_BUNDLE` directory on the worker. Compile
 `jail.c` alongside `session.h` to `session-jail` and provide trusted tar files
