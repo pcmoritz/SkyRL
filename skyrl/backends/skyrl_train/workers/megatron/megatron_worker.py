@@ -1502,6 +1502,10 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 f"seq_len={seq_len} tokens={real_tokens}"
             )
 
+        if os.environ.get("TMAX_GRADIENT_CHECK") == "1" and not getattr(self, "_tmax_grad_checked", False):
+            from tmax_before_update import capture_first
+
+            capture_first()
         metrics_list = self.model.forward_backward_mini_batch(
             micro_batches=micro_buffer,
             seq_len=seq_len,
@@ -1632,7 +1636,14 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
         # spans more than one call.
         self.model.run_pending_grad_sync()
 
-        grad_norm = self.strategy.optimizer_step(self.optimizer, self.model, self.scheduler, name="actor")
+        if os.environ.get("TMAX_GRADIENT_CHECK") == "1" and not getattr(self, "_tmax_grad_checked", False):
+            from tmax_before_update import guard
+
+            with guard(self.optimizer):
+                grad_norm = self.strategy.optimizer_step(self.optimizer, self.model, self.scheduler, name="actor")
+            self._tmax_grad_checked = True
+        else:
+            grad_norm = self.strategy.optimizer_step(self.optimizer, self.model, self.scheduler, name="actor")
         # New weights: stochastic weight rounding draws afresh.
         self._sync_expert_nvfp4_weight_version()
 

@@ -1,0 +1,98 @@
+# Tmax on Qwen4-35B-A3B
+
+This is the source used by the `wide-01` full fine-tune on one 8 × B200 node.
+It builds on [SkyRL PR #2933](https://github.com/skyrl-project/SkyRL/pull/2933)
+at `ae981530cfdf7d4e5e22e95fc2fd0136b856671c`. The parent example's
+[uv project](../pyproject.toml) pins the [vLLM 0.36.0rc0 fork](https://github.com/xinyuangui2/vllm/tree/0a15d569a9480d74657c3902e3522b367e32a6de).
+[stable_qsa.py](stable_qsa.py) validates that revision and the original QSA source,
+then patches the isolated install for both inference and training.
+
+## Training and checks
+
+- [train16.sh](train16.sh) contains the exact training overrides apart from the run label.
+  The eight GPUs alternate between eight single-GPU vLLM engines and Megatron with
+  expert parallelism 8. Each batch has 8 tasks × 32 attempts. The context limit is
+  67,584 tokens, with up to 65,536 tokens beyond the initial prompt.
+- [rollouts_wide.py](rollouts_wide.py) balances draws across original and newly verified
+  tasks. It handles command deadlines, truncated responses and invalid grades.
+  The 600-second episode deadline includes model generation and commands.
+- [wide_train.py](wide_train.py) compares FP32 logprobs bit for bit on all generated
+  action tokens, including groups filtered out of the loss. A mismatch stops the run.
+  Batches with zero advantage are resampled without an optimizer update.
+  The loss is [capped DPPO](../tmax_dppo.py) with learning rate 1e-6 and no LoRA.
+- Full checkpoints are staged on cluster storage at steps 1 and 4, then every
+  8 steps and at the final step. [storage16.py](storage16.py) retains the last two
+  verified recovery snapshots in S3. Weight exports use local disk.
+  [durable16.py](durable16.py) selects the best mean score on 95 TB-Lite tasks
+  at step 0 and every 25 steps. At step 500 the selected policy runs on 78
+  Terminal-Bench 2 tasks.
+
+## Prepared worker
+
+This snapshot contains the training and evaluation code. It assumes a Linux
+worker with CUDA 13, uv, Python 3.12, the AWS CLI, bsdtar, user namespaces,
+and the prepared assets below. Supply storage access through the workspace.
+Keep these assets and the training outputs outside Git.
+
+Set `TMAX_EXPERIMENT` to a new short name. [env.sh](env.sh) derives the paths.
+
+| Location | Required inputs |
+| --- | --- |
+| `/mnt/cluster_storage/models/Qwen4-35B-A3B` | Original base weights and tokenizer |
+| `/mnt/cluster_storage/tmax/data` | Held-out task trees under `tblite` and `tb2` |
+| `$RUN_DIR` = `/mnt/cluster_storage/tmax/$TMAX_EXPERIMENT/wide-01` | `train_tasks.json` keyed by task with index and tokenized prompt, `ids.json` mapping indices to keys, `original.json`, `tblite.json`, `tb2.json`, `verified/` records and `images/` manifests with `sha256/` blobs |
+| `$W` = `/mnt/local_storage/$TMAX_EXPERIMENT` | CUDA toolkit under `cuda-13/` and benchmark `bench10/` cache with metadata, layers and verifier archives |
+| `$W/restore` | `crane`, Linux sandbox helper built from [jail.c](jail.c), original unpacked images, `data/tasks/`, guest SDK and preflight records under `work/`, and the Tmax Open-Instruct environment sources under `upstream/training/open-instruct/` |
+| `$ANYSCALE_ARTIFACT_STORAGE/$TMAX_EXPERIMENT/wide-01` | Dedicated S3 prefix for recovery, best and final weights |
+
+## Running
+
+From the repository root on a prepared worker, use the same experiment name in both shells.
+The launcher checks storage before starting. The first command validates configuration and imports.
+The second starts local Ray and training.
+
+```bash
+export TMAX_EXPERIMENT=tmax-example-01
+T=examples/train/qwen4_bit_exact/tmax
+TMAX_ONLY_VALIDATE=1 uv run --isolated --no-project --python 3.12 bash "$T/launch16.sh" > /tmp/tmax-validate.log 2>&1
+uv run --isolated --no-project --python 3.12 bash "$T/launch16.sh" > /tmp/tmax-train.log 2>&1
+```
+
+Before the first optimizer step, the worker checks gradients on all eight ranks
+and finite differences on a sample of the LM-head inputs and weights. It waits
+up to 720 seconds for review after writing `gradient_fullwide01c.json`.
+Run this read-only check in the second shell and inspect the report.
+
+```bash
+export TMAX_EXPERIMENT=tmax-example-01
+T=examples/train/qwen4_bit_exact/tmax
+source "$T/env.sh"
+uv run --isolated --no-project --python 3.12 "$T/review_step1.py" > /tmp/tmax-review.log 2>&1
+cat /tmp/tmax-review.log
+```
+
+Only after a successful review, approve that run with
+`printf '%s\n' fullwide01c > "$RUN_DIR/allow_update_fullwide01c"`.
+The launcher enables the Megatron hook with `TMAX_GRADIENT_CHECK=1`.
+
+For recovery, [continue16.py](continue16.py) reconciles local and remote state
+and archives work after the last committed step. Run it only with the trainer
+stopped and after sourcing `env.sh`. It takes a unique `restore10_YYYYMMDD_HHMMSS`
+archive name and prints the verified checkpoint path for `TMAX_RESUME`.
+
+## Snapshot scope
+
+The workspace paths, run label and host-specific launch checks were generalized.
+The live job used `TMAX_FIRST_FROZEN=1` to replay the original first batch before
+any optimizer update. This requires the prior episodes, `history/wide01b` evidence,
+step-zero evaluation and base selection marker. Fresh runs sample step 1.
+The checkout excludes credentials, model files, images, prompts, logs, replay
+data and one-off recovery scripts from earlier runs.
+
+For the CPU checks from the repository root, run the following without a Ray cluster.
+
+```bash
+for check in verify_rollouts verify_length verify_pool; do
+    uv run --isolated --no-project --python 3.12 "examples/train/qwen4_bit_exact/tmax/$check.py" > "/tmp/$check.log" 2>&1 || exit 1
+done
+```

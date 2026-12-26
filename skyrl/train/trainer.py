@@ -667,6 +667,17 @@ class RayPPOTrainer:
                         with Timer("fwd_logprobs_values_reward", self.all_timings):
                             training_input = self.fwd_logprobs_values_reward(training_input)
 
+                        if getattr(self, "_tmax_no_signal", False):
+                            # The bit check ran, but every group has zero advantage.
+                            # Continue on the next dataloader batch at the same optimizer step.
+                            self._tmax_no_signal = False
+                            del training_input, generator_output
+                            async with self._weight_sync_deadline():
+                                await self.dispatch.save_weights_for_sampler()
+                            self.all_timings = {}
+                            self.all_metrics = {}
+                            continue
+
                         # 5. apply kl divergence penalty to rewards
                         if self.cfg.trainer.algorithm.use_kl_in_reward:
                             with Timer("apply_reward_kl_penalty", self.all_timings):

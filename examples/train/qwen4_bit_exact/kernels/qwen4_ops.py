@@ -861,8 +861,12 @@ def sparse_attention_reference(
         # Masked attention over the keys up to the chunk end. The mask allows exactly the tokens the kernel
         # reads: the selected blocks and the query's own incomplete block, up to the query.
         groups = heads // kv_heads
-        for c0 in range(0, length, query_chunk):
-            c1 = min(c0 + query_chunk, length)
+        # Only training uses this reference. Saving expanded K/V and masks from
+        # every query chunk costs quadratic memory. Save the input views and
+        # rematerialize one chunk at a time, using identical SDPA calls.
+        from torch.utils.checkpoint import checkpoint
+
+        def _tmax_attend_chunk(q_s, k_s, v_s, start, c0, c1):
             pos = torch.arange(c0, c1, device=q.device)
             keys = torch.arange(c1, device=q.device)
             num_blocks = (c1 + compress_ratio - 1) // compress_ratio
@@ -883,7 +887,17 @@ def sparse_attention_reference(
                     attn_mask=mask[None, None],
                     scale=scale,
                 )
-            outs.append(part[0].transpose(0, 1))
+            return part[0].transpose(0, 1)
+
+        for c0 in range(0, length, query_chunk):
+            c1 = min(c0 + query_chunk, length)
+            if torch.is_grad_enabled():
+                part = checkpoint(
+                    _tmax_attend_chunk, q_s, k_s, v_s, start, c0, c1, use_reentrant=False, preserve_rng_state=False
+                )
+            else:
+                part = _tmax_attend_chunk(q_s, k_s, v_s, start, c0, c1)
+            outs.append(part)
     return torch.cat(outs, dim=0)
 
 
@@ -1529,6 +1543,47 @@ def moe_block_layout(w_gate_up: Tensor, w_down: Tensor) -> Tuple[Tensor, Tensor]
     return convert(w_gate_up, gate_up_order), convert(w_down, down_order)
 
 
+def _tmax_rank_rows(fn, tokens, selected, local_experts, ep_rank, limit=65536):
+    # FlashInfer reserves output space for nonlocal rows too. Select exactly the
+    # local (token, k) pairs per block before releasing that block's padded buffer.
+    # Indices are relative to each block. Concatenation preserves the order of the
+    # full stable partition used by send_rows_home, without arithmetic on BF16.
+    rows, weights = [], []
+    for i in range(0, tokens.shape[0], limit):
+        sel = selected[i : i + limit]
+        part = fn(tokens[i : i + limit], sel)
+        mine = (sel.long() // local_experts == ep_rank).flatten()
+        pairs = torch.nonzero(mine, as_tuple=True)[0]
+        idx = part.expanded_idx_to_permuted_idx.flatten().index_select(0, pairs).long()
+        rows.append(part.gemm2_permuted.index_select(0, idx))
+        weights.append(part.expert_weights.clone())
+        del part, mine, pairs, idx
+    return torch.cat(rows, dim=0), torch.cat(weights, dim=0)
+
+
+def _tmax_bounded_experts(fn, tokens, selected, limit=65536):
+    # FlashInfer uses local row offsets inside each dispatch. Rebase these
+    # offsets into the joined buffer before the original EP gather/finalize.
+    from types import SimpleNamespace
+
+    if tokens.shape[0] <= limit:
+        return fn(tokens, selected)
+    rows, weights, indices = [], [], []
+    offset = 0
+    for i in range(0, tokens.shape[0], limit):
+        part = fn(tokens[i : i + limit], selected[i : i + limit])
+        idx = part.expanded_idx_to_permuted_idx
+        indices.append(torch.where(idx >= 0, idx + offset, idx))
+        weights.append(part.expert_weights)
+        rows.append(part.gemm2_permuted)
+        offset += part.gemm2_permuted.shape[0]
+    return SimpleNamespace(
+        gemm2_permuted=torch.cat(rows, dim=0),
+        expanded_idx_to_permuted_idx=torch.cat(indices, dim=0),
+        expert_weights=torch.cat(weights, dim=0),
+    )
+
+
 def moe_op(
     x: Tensor,
     w_router: Tensor,
@@ -1623,32 +1678,36 @@ def moe_op(
         # The engine converts the expert weights to FlashInfer's block layout in place at load. The trainer's
         # weights can change, so it builds a converted copy on every call, unless the caller holds one.
         w13_block, w2_block = frozen_experts.block_layout if frozen_experts else moe_block_layout(*rest[:2])
-        unfinalized = convert_flashinfer_moe_output(
-            flashinfer.fused_moe.trtllm_bf16_moe(
-                routing_logits=_vllm_linear(tokens, wr),
-                routing_bias=None,
-                hidden_states=tokens,
-                gemm1_weights=w13_block,
-                gemm2_weights=w2_block,
-                num_experts=num_experts,
-                top_k=top_k,
-                n_group=None,
-                topk_group=None,
-                intermediate_size=intermediate_size,
-                local_expert_offset=ep_rank * local_experts,
-                local_num_experts=local_experts,
-                routed_scaling_factor=None,
-                routing_method_type=RoutingMethodType.Renormalize,
-                activation_type=activation,
-                tune_max_num_tokens=16384,
-                routing_replay_out=selected,
+
+        def run_block(tokens, selected):
+            return convert_flashinfer_moe_output(
+                flashinfer.fused_moe.trtllm_bf16_moe(
+                    routing_logits=_vllm_linear(tokens, wr),
+                    routing_bias=None,
+                    hidden_states=tokens,
+                    gemm1_weights=w13_block,
+                    gemm2_weights=w2_block,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    n_group=None,
+                    topk_group=None,
+                    intermediate_size=intermediate_size,
+                    local_expert_offset=ep_rank * local_experts,
+                    local_num_experts=local_experts,
+                    routed_scaling_factor=None,
+                    routing_method_type=RoutingMethodType.Renormalize,
+                    activation_type=activation,
+                    tune_max_num_tokens=16384,
+                    routing_replay_out=selected,
+                    do_finalize=False,
+                ),
                 do_finalize=False,
-            ),
-            do_finalize=False,
-            num_tokens=tokens.shape[0],
-            top_k=top_k,
-        )
+                num_tokens=tokens.shape[0],
+                top_k=top_k,
+            )
+
         if ep_size == 1:
+            unfinalized = _tmax_bounded_experts(run_block, tokens, selected)
             routed = _engine_finalize(
                 unfinalized.gemm2_permuted,
                 unfinalized.expert_weights,
@@ -1658,28 +1717,20 @@ def moe_op(
                 engine_ep_size,
             )
             return _engine_block_output(routed, shared, shared_gate, merge_shared)
-        # This rank's rows of the pairs that its experts serve, in (token, k) order, go to the tokens' home ranks.
-        # The home rank sums the rows of its tokens in the engine's order.
+        rank_rows, all_weights = _tmax_rank_rows(run_block, tokens, selected, local_experts, ep_rank)
+        del tokens
         splits = expert_parallel.split_sizes(selected, ep_counts, local_experts, ep_group)
         local_pairs[:] = [sum(splits[0])]
-        # A stable sort puts this rank's pairs first, in (token, k) order; the split sizes give their number,
-        # so no boolean mask (and its device sync) selects them.
-        mine = (selected.long() // local_experts == ep_rank).flatten()
-        pairs = torch.argsort((~mine).to(torch.int8), stable=True)[: sum(splits[0])]
-        permuted = unfinalized.expanded_idx_to_permuted_idx.flatten().index_select(0, pairs).long()
+        assert rank_rows.shape[0] == local_pairs[0]
         home_rows = expert_parallel.send_rows_home(
-            unfinalized.gemm2_permuted.index_select(0, permuted),
-            selected,
-            ep_counts,
-            local_experts,
-            ep_group,
-            splits=splits,
+            rank_rows, selected, ep_counts, local_experts, ep_group, splits=splits
         )
+        del rank_rows
         start, count = sum(ep_counts[:ep_rank]), ep_counts[ep_rank]
         slots = torch.arange(count * top_k, dtype=torch.int32, device=inp.device).view(count, top_k)
         routed = _engine_finalize(
             home_rows,
-            unfinalized.expert_weights[start : start + count],
+            all_weights[start : start + count],
             slots,
             selected[start : start + count],
             num_experts,
