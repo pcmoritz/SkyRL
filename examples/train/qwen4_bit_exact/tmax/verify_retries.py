@@ -1,5 +1,6 @@
 """Test the real sampler with deterministic CPU-only attempts and two queues."""
 
+import ast
 import asyncio
 from collections import Counter
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace as Obj
+from unittest import TestCase
 from unittest.mock import patch
 
 from verify_rollouts import Tok, build, d
@@ -98,6 +100,35 @@ async def check(base):
     print("PASS 4 independent sampler starts, 1024 training attempts, 160 diagnostic-only, exclusion and no repeats")
 
 
+def check_worker_imports(base):
+    # Exercise the real guard without importing Ray or any GPU packages.
+    tree = ast.parse((d / "wide_train.py").read_text())
+    names = {"sandbox_options", "verify_sandbox"}
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    scope = dict(os=os, json=json, Path=Path)
+    exec(compile(tree, "wide_train.py", "exec"), scope)
+    verify = scope["verify_sandbox"]
+    modules = {
+        name: Obj(__file__=str(d / f"{name}.py"))
+        for name in ("rollouts_wide", "tmax_box", "task_retries", "sandbox_policy", "private_session", "public_web")
+    }
+    checked = []
+    modules["sandbox_policy"].checked = checked.append
+    env = dict(TMAX_TRAIN_SANDBOX="public-v1", TMAX_TRAIN_BUNDLE=str(base), TMAX_RETRY_PLAN=str(base / "retry.json"))
+    with patch.dict(os.environ, env), patch.dict(sys.modules, modules):
+        assert verify(d, env)["retry_groups"] == 6
+        assert checked == ["session-jail"]
+        for name in ("rollouts_wide", "tmax_box"):
+            with patch.object(modules[name], "__file__", str(base / f"{name}.py")):
+                with TestCase().assertRaisesRegex(RuntimeError, "Unexpected Tmax module"):
+                    verify(d, env)
+        with patch.dict(os.environ, {"TMAX_RETRY_PLAN": ""}):
+            with TestCase().assertRaisesRegex(RuntimeError, "Sandbox options differ"):
+                verify(d, env)
+    print("PASS worker imports, shadowed rollout and sandbox rejection, lost retry settings")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         asyncio.run(check(Path(td)))
+        check_worker_imports(Path(td))

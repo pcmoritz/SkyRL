@@ -222,8 +222,45 @@ class Experiment(BasePPOExp):
         return ExactTrainer(**kw)
 
 
+def sandbox_options():
+    return {name: os.environ.get(name) for name in ("TMAX_TRAIN_SANDBOX", "TMAX_TRAIN_BUNDLE", "TMAX_RETRY_PLAN")}
+
+
+def verify_sandbox(source_dir, expected):
+    """Ray can put the driver directory ahead of PYTHONPATH in a worker."""
+    if sandbox_options() != expected:
+        raise RuntimeError("Sandbox options differ between the driver and worker")
+    profile = expected["TMAX_TRAIN_SANDBOX"]
+    plan = expected["TMAX_RETRY_PLAN"]
+    if not (profile or plan):
+        return None
+
+    import importlib
+
+    names = ["rollouts_wide", "tmax_box", "task_retries"]
+    if profile:
+        if profile != "public-v1":
+            raise ValueError("Unknown Tmax training sandbox")
+        names.extend(["sandbox_policy", "private_session", "public_web"])
+    for name in names:
+        module = importlib.import_module(name)
+        if Path(module.__file__).resolve() != source_dir / f"{name}.py":
+            raise RuntimeError(f"Unexpected Tmax module {module.__file__}, expected it under {source_dir}")
+    if profile:
+        import sandbox_policy
+
+        sandbox_policy.checked("session-jail")
+    groups = len(json.loads(Path(plan).read_text())["groups"]) if plan else 0
+    return dict(profile=profile, retry_groups=groups, source=str(source_dir))
+
+
 @ray.remote(num_cpus=1)
-def run(cfg):
+def run(cfg, source_dir, options, validate_only):
+    sandbox = verify_sandbox(source_dir, options)
+    if validate_only:
+        return sandbox
+    if sandbox is not None:
+        event("sandbox_ready", **sandbox)
     from skyrl.backends.skyrl_train.utils.ppo_utils import PolicyLossRegistry
 
     if "dppo_capped" not in PolicyLossRegistry.list_available():
@@ -252,13 +289,21 @@ if __name__ == "__main__":
     assert tmax_before_update.root == Path(os.environ["RUN_DIR"])
     assert cfg.generator.inference_engine.enable_prefix_caching
     assert cfg.generator.n_samples_per_prompt == 32 and cfg.trainer.train_batch_size == 8
-    if os.environ.get("TMAX_ONLY_VALIDATE"):
+    validate = os.environ.get("TMAX_ONLY_VALIDATE")
+    source_dir = Path(__file__).resolve().parent
+    options = sandbox_options()
+    if validate == "ray" and os.environ.get("RAY_ADDRESS") != "local":
+        raise RuntimeError("Ray preflight requires RAY_ADDRESS=local")
+    if validate and validate != "ray":
+        verify_sandbox(source_dir, options)
         import rollouts_wide, tmax_box, wideimages, bench_eval16  # noqa: F401
 
         print("PASS configs, 8x32, prefix cache, imports and trainer batch", len(TrainingTasks()))
     else:
         initialize_ray(cfg)
         try:
-            ray.get(run.remote(cfg))
+            result = ray.get(run.remote(cfg, source_dir, options, validate == "ray"))
+            if validate == "ray":
+                print("PASS Ray worker sandbox", result)
         finally:
             ray.shutdown()

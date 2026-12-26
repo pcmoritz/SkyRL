@@ -135,6 +135,13 @@ absolute bundle path and `TMAX_TRAIN_SANDBOX=public-v1` before launching.
 [sandbox_smoke.py](sandbox_smoke.py) includes the prepared-image probes. Use
 a sufficiently high open-file limit for 192 concurrent sessions.
 
+Keep `wide_train.py`, the rollout code and the sandbox modules in the same
+directory. Ray can search the driver's directory before `PYTHONPATH`. The
+trainer checks the worker's imports and environment before creating the model.
+Run the launcher with `TMAX_ONLY_VALIDATE=ray` to exercise the same check in
+a local Ray worker without starting training. The launch script sets
+`RAY_ADDRESS=local`. Unset `TMAX_ONLY_VALIDATE` before the training run.
+
 For paired retries, set `TMAX_RETRY_PLAN` to a JSON file with `after` set to the
 resume step and `groups` containing objects with `task` and original `step`.
 Each batch selects up to two eligible groups. Each receives 32 freshly seeded
