@@ -95,7 +95,7 @@ data and one-off recovery scripts from earlier runs.
 For the CPU checks from the repository root, run the following without a Ray cluster.
 
 ```bash
-for check in verify_rollouts verify_length verify_pool verify_storage; do
+for check in verify_rollouts verify_length verify_pool verify_storage verify_retries verify_diagnostic_failure; do
     uv run --isolated --no-project --python 3.12 "examples/train/qwen4_bit_exact/tmax/$check.py" > "/tmp/$check.log" 2>&1 || exit 1
 done
 ```
@@ -154,4 +154,13 @@ Each batch selects up to two eligible groups. Each receives 32 freshly seeded
 training attempts and 32 diagnostic attempts using the original seeds on
 current weights. Diagnostics go into `diagnostics/` and never enter the loss.
 The training batch stays at 8 × 32. The sampler recovers retry progress from
-`progress.jsonl`. Use the same CPU test command as above with `verify_retries`.
+`progress.jsonl`. Each retry result counts `valid_diagnostics` and
+`invalid_diagnostics` separately. Divide `diagnostic_passes` by
+`valid_diagnostics` for the diagnostic pass rate. If that count is zero,
+report the rate as unavailable.
+
+A failed grader setup produces a missing grade. On a training attempt, the
+sampler masks the entire group and holds the task for review. On a diagnostic
+attempt, the sampler records the invalid result and continues training.
+Diagnostic exceptions produce a `diagnostic_error` event without guest output.
+Cancellation and training exceptions propagate to the driver.

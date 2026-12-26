@@ -51,13 +51,21 @@ async def paired_batch(generator, step, paired, rows, tids, order, episode, slot
         key = row["task"]
         tag = SimpleNamespace(repetition_id=tid.repetition_id, to_string=lambda: f"diagnostic-{step}-{tid.to_string()}")
         async with slots:
-            result = await run.attempt(row, tag, paired[key])
+            try:
+                result = await run.attempt(row, tag, paired[key])
+            except Exception as exc:
+                # These calls have no role in the policy loss. Never convert an
+                # exception into a failed task or catch cancellation of the run.
+                generator.event(
+                    "diagnostic_error", step=step, task=key, attempt=tid.repetition_id, kind_of_error=type(exc).__name__
+                )
+                return key, tid.repetition_id, None, "diagnostic_error", None, 0, True
         return (
             key,
             tid.repetition_id,
             result["seed"],
             result["stop"],
-            result["reward"],
+            result["reward"] if not result["invalid_grade"] else None,
             sum(result["mask"]),
             result["invalid_grade"],
         )
@@ -89,7 +97,8 @@ async def paired_batch(generator, step, paired, rows, tids, order, episode, slot
         metrics[key] = dict(
             original_step=original,
             diagnostics=len(records),
-            diagnostic_passes=sum(r[4] for r in records),
+            valid_diagnostics=sum(not r[6] for r in records),
+            diagnostic_passes=sum(r[4] for r in records if not r[6]),
             trained_passes=sum(s["reward"] for s in updates),
             invalid_diagnostics=sum(r[6] for r in records),
             invalid_train=sum(s["invalid_grade"] for s in updates),

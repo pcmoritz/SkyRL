@@ -129,11 +129,15 @@ class Box:
 
             before_grade(self)
         data = subprocess.check_output(["tar", "-C", str((ROOT / "data/tasks") / self.name), "-cf", "-", "tests"])
-        self.call(
+        rc, out = self.call(
             "cd / && rm -rf /tests /logs/verifier && mkdir -p /logs/verifier && tar --no-same-owner -xf -",
             stdin=data,
-            check=True,
+            check=False,
         )
+        if rc:
+            # A broken guest cannot prepare the verifier. Treat it just like a
+            # missing grade so the existing group-level loss mask applies.
+            return 0, {"missing": True, "rc": rc, "stage": "grader_setup", "log": out[-800:]}
         rc, out = self.call("bash /tests/test.sh", timeout=timeout)
         code, s = self.call("cat /logs/verifier/reward.txt")
         if code or s not in ("0", "1", "0.0", "1.0"):
