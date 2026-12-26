@@ -62,8 +62,20 @@ class Box:
             check=True,
         )
         setup_runtime(self)
+        if os.environ.get("TMAX_TRAIN_SANDBOX") == "public-v1" and type(self) is Box:
+            from sandbox_policy import configure
+
+            try:
+                configure(self)
+            except BaseException:
+                self.close()
+                raise
 
     def call(self, command, *args, stdin=b"", timeout=120, check=False, propagate_timeout=False):
+        if getattr(self, "_session", None) is not None:
+            return self._session.call(
+                command, *args, stdin=stdin, timeout=timeout, check=check, propagate_timeout=propagate_timeout
+            )
         cmd = [
             "/usr/bin/unshare",
             "-Urnifp",
@@ -112,6 +124,10 @@ class Box:
         )
 
     def grade(self, timeout=600):
+        if getattr(self, "_session", None) is not None:
+            from sandbox_policy import before_grade
+
+            before_grade(self)
         data = subprocess.check_output(["tar", "-C", str((ROOT / "data/tasks") / self.name), "-cf", "-", "tests"])
         self.call(
             "cd / && rm -rf /tests /logs/verifier && mkdir -p /logs/verifier && tar --no-same-owner -xf -",
@@ -125,4 +141,9 @@ class Box:
         return int(float(s)), {"rc": rc, "log": out[-800:]}
 
     def close(self):
-        self.temp.cleanup()
+        try:
+            if getattr(self, "_session", None) is not None:
+                self._session.close()
+                self._session = None
+        finally:
+            self.temp.cleanup()

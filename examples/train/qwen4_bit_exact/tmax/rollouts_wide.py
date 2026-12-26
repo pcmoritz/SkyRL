@@ -208,6 +208,19 @@ class Generator:
                         + self.tokens("\n[Output shortened. Request just the relevant lines.]\n", allow_special=False)
                         + body[-side:]
                     )
+                if not split and turn == 0 and os.environ.get("TMAX_TRAIN_SANDBOX") == "public-v1":
+                    from sandbox_policy import config as sandbox_config
+
+                    installed = sandbox_config["assets"].get(task, [])
+                    if "asr" in installed:
+                        body += self.tokens(
+                            "\nOffline speech recognition is available via whisper-cli -t 1 -m /opt/offline/ggml-tiny.en.bin -f audio.wav (16kHz mono).",
+                            allow_special=False,
+                        )
+                    if "jq" in installed:
+                        body += self.tokens(
+                            "\nOfficial jq 1.6 linux64 download cached at /opt/offline/jq-linux64.", allow_special=False
+                        )
                 if level > notices:
                     notices = level
                     room = max(0, left - len(body) - len(extra) - len(self.tool_suffix) - 64)
@@ -303,7 +316,9 @@ class Generator:
             choices = sorted(available)
             random.Random(42 + self.batches).shuffle(choices)
             choices.sort(key=self.draws.__getitem__)
-            chosen = choices[:8]
+            from task_retries import paired_batch, prioritize
+
+            chosen, paired = prioritize(self.work, choices, step)
             mapping = dict(zip(groups, chosen, strict=True))
             rows = [dict(task=mapping[r["task"]], **self.wide_pool[mapping[r["task"]]]) for r in rows]
             tids = [replace(t, instance_id=r["task"]) for r, t in zip(rows, tids, strict=True)]
@@ -333,8 +348,10 @@ class Generator:
 
             # Round-robin across tasks so long trials on one task cannot block all other tasks.
             order = sorted(range(len(rows)), key=lambda i: tids[i].repetition_id)
-            shuffled = await asyncio.gather(*(episode(rows[i], tids[i]) for i in order))
-            await asyncio.to_thread(local.cleanup)
+            try:
+                shuffled = await paired_batch(self, step, paired, rows, tids, order, episode, slots)
+            finally:
+                await asyncio.to_thread(local.cleanup)
             output = [None] * len(rows)
             for i, sample in zip(order, shuffled, strict=True):
                 output[i] = sample
